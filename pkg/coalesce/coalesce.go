@@ -46,8 +46,9 @@ func New(c net.Conn) *Conn {
 	return &Conn{Conn: c}
 }
 
-// Write accumulates ciphertext and reports full success. The bytes are copied
-// because crypto/tls reuses its record output buffers after Write returns.
+// Write accumulates ciphertext and reports full success, unless the
+// self-flush past bufHardLimit fails. The bytes are copied because
+// crypto/tls reuses its record output buffers after Write returns.
 func (c *Conn) Write(p []byte) (int, error) {
 	c.mu.Lock()
 	if c.buf == nil && len(p) > bufIdleCap {
@@ -57,9 +58,11 @@ func (c *Conn) Write(p []byte) (int, error) {
 	n := len(c.buf)
 	c.mu.Unlock()
 	if n > bufHardLimit {
-		// Self-defense: if a caller ever forgets to flush, drop the
-		// accumulation instead of growing without bound.
-		_ = c.Flush()
+		// Self-defense: if a caller ever forgets to flush, flush the
+		// accumulation instead of growing without bound; a burst larger than
+		// the limit arrives here as well. The records leave with this flush,
+		// so a failed one is this write's to report.
+		return len(p), c.Flush()
 	}
 	return len(p), nil
 }

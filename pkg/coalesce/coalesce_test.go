@@ -144,6 +144,28 @@ func TestCoalesceHardLimitSelfFlushes(t *testing.T) {
 	}
 }
 
+// TestCoalesceHardLimitSelfFlushSurfacesWriteError covers a burst that
+// crosses the hard limit on a socket that fails. The self-flush is the only
+// flush this data gets, so its failure is the crossing write's to report
+// instead of full success with the records already gone.
+func TestCoalesceHardLimitSelfFlushSurfacesWriteError(t *testing.T) {
+	rec := &coalesceRecConn{failOn: 1}
+	c := New(rec)
+	chunk := bytes.Repeat([]byte("x"), 32<<10)
+	var err error
+	for i := 0; i <= bufHardLimit/(32<<10); i++ {
+		if _, err = c.Write(chunk); err != nil {
+			break
+		}
+	}
+	if err == nil {
+		t.Fatal("the write that crossed the hard limit reported success although the self-flush failed")
+	}
+	if c.Pending() != 0 {
+		t.Fatalf("pending = %d after the failed self-flush, want the dropped burst", c.Pending())
+	}
+}
+
 // TestCloseNotDeadlockedByBlockedFlush reproduces the deadlock escape: with
 // a synchronous pipe whose peer never reads, a Read-triggered flush blocks
 // mid-write holding mu. Close must still return promptly (deadline escape

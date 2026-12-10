@@ -113,7 +113,10 @@ func (vc *Conn) Read(b []byte) (int, error) {
 //   - the bytes this conn still holds from the outer TLS conn's record
 //     buffers after a commandPaddingDirect handoff (input and rawInput are
 //     drained by Read before it goes direct, and a small Read leaves the
-//     rest of them pending here);
+//     rest of them pending here). Before that handoff rawInput is
+//     ciphertext the TLS layer has not decrypted yet, often less than one
+//     record, so a Read would still wait for the socket: those bytes are
+//     not reported;
 //   - whatever the conn currently being read through already holds: the
 //     VLESS overlay (and the bufio layer under it) before the handoff, the
 //     raw underlay once reads go direct.
@@ -135,8 +138,13 @@ func (vc *Conn) ReadBuffered() int {
 		if vc.input != nil {
 			own += vc.input.Len()
 		}
-		if rawInput := vc.rawInput.get(); rawInput != nil {
-			own += rawInput.Len()
+		// Until the commandPaddingDirect handoff drains rawInput, it holds
+		// ciphertext of records the TLS layer has not decrypted yet, often a
+		// partial one: the next Read would wait for the socket.
+		if vc.readLastCommand == commandPaddingDirect && !vc.rawInputDrained {
+			if rawInput := vc.rawInput.get(); rawInput != nil {
+				own += rawInput.Len()
+			}
 		}
 		if vc.reader != nil && vc.reader.directRead {
 			src = vc.Conn

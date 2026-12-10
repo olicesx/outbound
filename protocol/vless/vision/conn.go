@@ -113,7 +113,10 @@ func (vc *Conn) Read(b []byte) (int, error) {
 //   - the bytes this conn still holds from the outer TLS conn's record
 //     buffers after a commandPaddingDirect handoff (input and rawInput are
 //     drained by Read before it goes direct, and a small Read leaves the
-//     rest of them pending here);
+//     rest of them pending here). Before that handoff rawInput is
+//     ciphertext the TLS layer has not decrypted yet, often less than one
+//     record, so a Read would still wait for the socket: those bytes are
+//     not reported;
 //   - whatever the conn currently being read through already holds: the
 //     VLESS overlay (and the bufio layer under it) before the handoff, the
 //     raw underlay once reads go direct.
@@ -135,8 +138,13 @@ func (vc *Conn) ReadBuffered() int {
 		if vc.input != nil {
 			own += vc.input.Len()
 		}
-		if rawInput := vc.rawInput.get(); rawInput != nil {
-			own += rawInput.Len()
+		// Until the commandPaddingDirect handoff drains rawInput, it holds
+		// ciphertext of records the TLS layer has not decrypted yet, often a
+		// partial one: the next Read would wait for the socket.
+		if vc.readLastCommand == commandPaddingDirect && !vc.rawInputDrained {
+			if rawInput := vc.rawInput.get(); rawInput != nil {
+				own += rawInput.Len()
+			}
 		}
 		if vc.reader != nil && vc.reader.directRead {
 			src = vc.Conn
@@ -228,15 +236,43 @@ func (vc *Conn) WriteTo(w io.Writer) (n int64, err error) {
 			}
 		}
 	}
-	// It is safe to get the TCPConn here, because directRead == true.
-	conn, _ := getUnderlayTCPConnUnixConn(vc.Conn)
-	// w is *sniffing.ConnSniffer.
-	// It is safe to get the TCPConn here, because we are downloading something and sniffing is over.
-	w_, _ := getUnderlayTCPConnUnixConn(w)
-	_n, err := conn.(io.WriterTo).WriteTo(w_.(io.Writer))
-	// log.Println("Read", n, _n)
-	n += _n
-	return n, err
+	// The splice needs a socket at both ends: the underlay, and w, which is
+	// *sniffing.ConnSniffer over the client socket (we are downloading
+	// something and sniffing is over). getUnderlayTCPConnUnixConn reports a
+	// wrapper it cannot see through by returning its argument untouched, and
+	// the assertions on that used to panic.
+	conn, ok := getUnderlayTCPConnUnixConn(vc.Conn)
+	w_, wOk := getUnderlayTCPConnUnixConn(w)
+	if ok && wOk {
+		wt, isWriterTo := conn.(io.WriterTo)
+		dst, isWriter := w_.(io.Writer)
+		if isWriterTo && isWriter {
+			_n, err := wt.WriteTo(dst)
+			// log.Println("Read", n, _n)
+			return n + _n, err
+		}
+	}
+	// No splice: reads are direct by now, so relay through a pooled buffer
+	// the way io.Copy does when neither end offers a fast path.
+	b := pool.Get(4096)
+	defer b.Put()
+	for {
+		_n, err := vc.Read(b)
+		if err == io.EOF {
+			return n, nil
+		}
+		if err != nil {
+			return n, err
+		}
+		_nw, err := w.Write(b[:_n])
+		n += int64(_nw)
+		if err != nil {
+			return n, err
+		}
+		if _nw < _n {
+			return n, io.ErrShortWrite
+		}
+	}
 }
 
 func (vc *Conn) read(b []byte) (int, error) {

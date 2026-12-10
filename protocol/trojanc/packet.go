@@ -60,7 +60,12 @@ func (c *PacketConn) ReadFrom(p []byte) (n int, addr netip.AddrPort, err error) 
 		if n, err = io.ReadFull(c.Conn, p); err != nil {
 			return 0, netip.AddrPort{}, err
 		}
-		_, _ = io.CopyN(io.Discard, c.Conn, int64(length-len(p)))
+		// A remainder left unread would be parsed as the next datagram's
+		// metadata, so only a discard that consumed all of it may be
+		// reported as a drop.
+		if _, err = io.CopyN(io.Discard, c.Conn, int64(length-len(p))); err != nil {
+			return 0, netip.AddrPort{}, err
+		}
 		if addr, err = m.DomainIpMapping(&c.domainIpMapping); err != nil {
 			return 0, netip.AddrPort{}, err
 		}

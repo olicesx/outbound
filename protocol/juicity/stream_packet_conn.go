@@ -52,7 +52,12 @@ func (c *PacketConn) ReadFrom(p []byte) (n int, addrPort netip.AddrPort, err err
 		if n, err = io.ReadFull(c.Conn, p); err != nil {
 			return 0, netip.AddrPort{}, err
 		}
-		_, _ = io.CopyN(io.Discard, c.Conn, int64(length-len(p)))
+		// A remainder left unread would be parsed as the next datagram's
+		// metadata on this multiplexed stream, so only a discard that
+		// consumed all of it may be reported as a drop.
+		if _, err = io.CopyN(io.Discard, c.Conn, int64(length-len(p))); err != nil {
+			return 0, netip.AddrPort{}, err
+		}
 		// Delivering the truncated bytes as success would corrupt the
 		// datagram silently; surface the drop instead.
 		if addrPort, err = m.DomainIpMapping(&c.domainIpMapping); err != nil {

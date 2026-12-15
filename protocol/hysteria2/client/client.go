@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	outbounderrors "github.com/daeuniverse/outbound/common/errors"
@@ -465,6 +466,9 @@ type tcpConn struct {
 	// reads, so every reader observes the same handshake outcome.
 	establishOnce sync.Once
 	respErr       error
+	// handshakeDone records that a fast-open response was consumed and reads
+	// now pass straight through to the QUIC stream.
+	handshakeDone atomic.Bool
 }
 
 func (c *tcpConn) readFastOpenResponse() error {
@@ -485,7 +489,9 @@ func (c *tcpConn) readFastOpenResponse() error {
 		}
 		if !ok {
 			c.respErr = coreErrs.DialError{Message: "from remote: " + msg}
+			return
 		}
+		c.handshakeDone.Store(true)
 	})
 	return c.respErr
 }
@@ -600,11 +606,15 @@ func (io *udpIOImpl) SendMessage(buf []byte, msg *protocol.UDPMessage) error {
 }
 
 // ReadBuffered reports immediately-readable stream bytes from the QUIC
-// receive path. Until the deferred handshake response is consumed the
-// signal reports the stream only, never the pending response bytes, so it
-// stays conservative during fast open. It backs write-batching copy loops
+// receive path once the stream's Read is a pass-through. During fast open
+// the deferred handshake response still has to be consumed from that same
+// receive path; the QUIC buffer may hold only part of it, so the hint stays
+// zero until the response has been read. It backs write-batching copy loops
 // that must not issue speculative reads or arm deadlines on streams.
 func (c *tcpConn) ReadBuffered() int {
+	if !c.Established && !c.handshakeDone.Load() {
+		return 0
+	}
 	if rb, ok := c.Orig.Stream.(interface{ ReadBuffered() int }); ok {
 		return rb.ReadBuffered()
 	}

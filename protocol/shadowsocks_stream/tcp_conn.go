@@ -100,16 +100,32 @@ func (c *TcpConn) Read(b []byte) (n int, err error) {
 	return n, nil
 }
 
-// ReadBuffered reports immediately-readable plaintext bytes by delegating
-// to the wrapped conn. This layer decrypts in place into the caller's
-// buffer and keeps nothing between Reads, but the dialer installs a
-// BufferedReaderConn beneath it and the embedded netproxy.Conn promotes no
-// optional methods, so without this forward the netproxy.ReadBuffered walk
-// stops here and reports zero while the bufio layer holds a full buffer. It
-// backs write-batching copy loops that must not issue speculative reads or
-// arm deadlines on record-framed streams.
+// ReadBuffered reports immediately-readable plaintext bytes. This is a
+// transparent stream cipher: after the stream IV is consumed, every byte a
+// lower BufferedReaderConn holds is decrypted in place by the next Read, so
+// forwarding its count is truthful. Before the IV is consumed the layer
+// needs ivLen bytes plus at least one payload byte; a lower buffer holding
+// only the IV (or less) would still make the next Read wait, so the hint is
+// zero there. The embedded netproxy.Conn promotes no optional methods, so
+// without this method the netproxy.ReadBuffered walk stops here and reports
+// zero while the bufio layer holds a full buffer. It backs write-batching
+// copy loops that must not issue speculative reads or arm deadlines on
+// record-framed streams.
 func (c *TcpConn) ReadBuffered() int {
-	return netproxy.ReadBuffered(c.Conn)
+	if !c.readMutex.TryLock() {
+		return 0
+	}
+	decryptStarted := c.cipher.DecryptInited()
+	c.readMutex.Unlock()
+	lower := netproxy.ReadBuffered(c.Conn)
+	if decryptStarted {
+		return lower
+	}
+	ivLen := c.cipher.InfoIVLen()
+	if lower <= ivLen {
+		return 0
+	}
+	return lower - ivLen
 }
 
 func (c *TcpConn) Write(b []byte) (n int, err error) {

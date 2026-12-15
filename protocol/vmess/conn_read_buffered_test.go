@@ -193,12 +193,14 @@ func TestConnReadBufferedReportsChunkRemainder(t *testing.T) {
 	}
 }
 
-// TestConnReadBufferedAddsUnderlayBehindBufferedReader composes the conn's
-// own remainder with the bufio layer the dialer installs beneath it, in the
-// shape the relay sees: ReadBuffered must never drop below the conn's own
-// share, and a relay-style loop that reads while the hint is positive must
-// drain the whole stream without one extra underlay read.
-func TestConnReadBufferedAddsUnderlayBehindBufferedReader(t *testing.T) {
+// TestConnReadBufferedIgnoresUnderlayBehindBufferedReader pins the
+// layer-local contract for the VMess chunk layer: the dialer installs a
+// bufio reader beneath it, but bytes in that buffer may be only part of the
+// next wire chunk, so ReadBuffered reports just the decrypted remainder this
+// conn holds. A relay loop that reads while the hint is positive drains that
+// remainder, then the next Read refills the next chunk through the framing
+// layer without over-reporting the lower buffer.
+func TestConnReadBufferedIgnoresUnderlayBehindBufferedReader(t *testing.T) {
 	const c1, c2, c3 = 1000, 500, 300
 	key := make([]byte, 16)
 	aead, err := NewAesGcm(key)
@@ -222,9 +224,7 @@ func TestConnReadBufferedAddsUnderlayBehindBufferedReader(t *testing.T) {
 	if got := buffered.ReadBuffered(); got == 0 {
 		t.Fatal("bufio layer reports nothing buffered; the test needs a pre-filled buffer")
 	}
-	if want := own + buffered.ReadBuffered(); conn.ReadBuffered() != want {
-		t.Fatalf("ReadBuffered() = %d, want own %d + underlay %d", conn.ReadBuffered(), own, buffered.ReadBuffered())
-	}
+	rbCheckBuffered(t, "with the first chunk's remainder pending", conn, own)
 
 	under.frozen = true
 	reads := 0
@@ -236,19 +236,65 @@ func TestConnReadBufferedAddsUnderlayBehindBufferedReader(t *testing.T) {
 		n := min(len(buf), conn.ReadBuffered())
 		got = append(got, buf[:rbRead(t, conn, buf[:n])]...)
 	}
-	if len(got) != len(want) {
-		t.Fatalf("relayed %d bytes while the hint stayed positive, want %d", len(got), len(want))
+	if len(got) != c1 {
+		t.Fatalf("relayed %d bytes while the hint stayed positive, want the conn's own %d", len(got), c1)
 	}
-	if !bytes.Equal(got, want) {
+	if !bytes.Equal(got, want[:c1]) {
 		t.Fatal("plaintext mismatch after the relay loop")
 	}
 	rbCheckBuffered(t, "after the relay loop", conn, 0)
-	if buffered.ReadBuffered() != 0 {
-		t.Fatalf("bufio layer still reports %d bytes", buffered.ReadBuffered())
+	if buffered.ReadBuffered() == 0 {
+		t.Fatal("bufio layer reports nothing buffered; the next chunk should still be queued")
 	}
+
+	// The hint is empty, but the next Read still pulls the queued next chunk
+	// through the framing layer and leaves its decrypted remainder pending.
+	got = append(got, buf[:rbRead(t, conn, buf[:1])]...)
 	if under.reads != 1 {
-		t.Fatalf("relay loop read the underlay: reads = %d, want 1", under.reads)
+		t.Fatalf("next chunk read the underlay: reads = %d, want 1 (bufio already held it)", under.reads)
 	}
+	if !bytes.Equal(got, want[:c1+1]) {
+		t.Fatal("plaintext mismatch after the first byte of the next chunk")
+	}
+	rbCheckBuffered(t, "after the first byte of the next chunk", conn, c2-1)
+}
+
+// TestConnReadBufferedIgnoresPartialFrameBelow is the regression for the
+// framing-layer over-report: a bufio reader below the VMess layer may hold
+// only part of the next wire chunk, which the next Read cannot return until
+// the rest arrives. ReadBuffered must report zero then, and must still report
+// the decrypted remainder once a complete chunk has been decoded into the
+// conn.
+func TestConnReadBufferedIgnoresPartialFrameBelow(t *testing.T) {
+	const c1, c2 = 1000, 500
+	key := make([]byte, 16)
+	aead, err := NewAesGcm(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	iv := make([]byte, 16)
+	nonceGen := GenerateChunkNonce(iv, uint32(aead.NonceSize()))
+	wireA := rbVMessWire(aead, nonceGen, rbChunk('A', c1))
+	wireB := rbVMessWire(aead, nonceGen, rbChunk('B', c2))
+	partial := append(append([]byte(nil), wireA...), wireB[:len(wireB)/2]...)
+	under := &rbScript{script: partial}
+	buffered := netproxy.ForceBufferedReaderConn(under, 32<<10)
+	conn := rbVMessConn(buffered, aead, iv)
+	buf := make([]byte, 4096)
+
+	if got := buf[:rbRead(t, conn, buf[:c1])]; !bytes.Equal(got, rbChunk('A', c1)) {
+		t.Fatal("plaintext mismatch after consuming chunk 1")
+	}
+	if buffered.ReadBuffered() == 0 {
+		t.Fatal("bufio layer reports nothing buffered; the test needs a partial next frame queued")
+	}
+	rbCheckBuffered(t, "with only a partial next frame buffered below", conn, 0)
+
+	under.script = append(under.script, wireB[len(wireB)/2:]...)
+	if got := buf[:rbRead(t, conn, buf[:1])]; got[0] != 'B' {
+		t.Fatalf("first byte of chunk 2 = %q, want B", got[0])
+	}
+	rbCheckBuffered(t, "after a complete chunk was decoded and one byte read", conn, c2-1)
 }
 
 // TestConnReadBufferedDoesNotWaitBehindInFlightRead parks a Read in the

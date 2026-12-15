@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/daeuniverse/outbound/netproxy"
@@ -22,6 +23,7 @@ type Conn struct {
 	packetWriteBuf []byte
 	headerOnce     sync.Once
 	headerErr      error
+	readHeaderDone atomic.Bool
 
 	closeDeferFn  func()
 	transportDone <-chan struct{}
@@ -104,6 +106,7 @@ func (c *Conn) Read(b []byte) (n int, err error) {
 		if c.headerErr != nil {
 			return 0, c.headerErr
 		}
+		c.readHeaderDone.Store(true)
 	}
 	return c.Stream.Read(b)
 }
@@ -165,9 +168,15 @@ func NewConn(stream quic.Stream, mdata *trojanc.Metadata, closeDeferFn func(), t
 }
 
 // ReadBuffered reports immediately-readable stream bytes from the QUIC
-// receive path. It backs write-batching copy loops that must not issue
-// speculative reads or arm deadlines on streams.
+// receive path. A client reads the stream directly, and a server does so
+// once the one-time request header has been consumed; while that header is
+// still pending the QUIC buffer may hold only part of it and the next Read
+// could block, so the hint stays zero. It backs write-batching copy loops
+// that must not issue speculative reads or arm deadlines on streams.
 func (c *Conn) ReadBuffered() int {
+	if c.Metadata != nil && !c.Metadata.IsClient && !c.readHeaderDone.Load() {
+		return 0
+	}
 	if rb, ok := c.Stream.(interface{ ReadBuffered() int }); ok {
 		return rb.ReadBuffered()
 	}

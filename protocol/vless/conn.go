@@ -263,11 +263,26 @@ func (c *Conn) ReadRespHeader() (err error) {
 	return nil
 }
 
-// ReadBuffered reports immediately-readable plaintext bytes by delegating
-// to the wrapped conn (the bufio layer owns the userspace queue for TLS
-// transports). It backs write-batching copy loops that must not issue
-// speculative reads or arm deadlines on record-framed streams.
+// ReadBuffered reports immediately-readable plaintext bytes. VLESS is a
+// pass-through stream once its response/request header is consumed, so the
+// bufio layer beneath it is a truthful userspace queue for those bytes and
+// the count may delegate to it. Before the header is done, or while
+// frame-prefixed UDP datagrams are being reassembled, lower bytes may be a
+// partial header or datagram that the next Read must wait to complete, so
+// the hint stays zero. It backs write-batching copy loops that must not
+// issue speculative reads or arm deadlines on record-framed streams.
 func (c *Conn) ReadBuffered() int {
+	if c.metadata.Network == "udp" && c.metadata.Flow != XRV {
+		return 0
+	}
+	if !c.readMutex.TryLock() {
+		return 0
+	}
+	ready := c.readHeaderDone && c.headerErr == nil
+	c.readMutex.Unlock()
+	if !ready {
+		return 0
+	}
 	return netproxy.ReadBuffered(c.Conn)
 }
 

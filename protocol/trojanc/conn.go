@@ -30,10 +30,11 @@ type Conn struct {
 	metadata Metadata
 	pass     [56]byte
 
-	writeMutex sync.Mutex
-	headerOnce sync.Once
-	headerErr  error
-	onceWrite  atomic.Bool
+	writeMutex     sync.Mutex
+	headerOnce     sync.Once
+	headerErr      error
+	readHeaderDone atomic.Bool
+	onceWrite      atomic.Bool
 
 	// packetWriteBuf is the reusable sealed-datagram scratch, guarded by
 	// writeMutex (see borrowPacketWriteBuffer).
@@ -196,6 +197,7 @@ func (c *Conn) Read(b []byte) (n int, err error) {
 		if c.headerErr != nil {
 			return 0, c.headerErr
 		}
+		c.readHeaderDone.Store(true)
 	}
 	return c.Conn.Read(b)
 }
@@ -237,11 +239,22 @@ func (c *Conn) ReadReqHeader() (err error) {
 	return nil
 }
 
-// ReadBuffered reports immediately-readable plaintext bytes by delegating
-// to the wrapped conn (the bufio layer owns the userspace queue for TLS
-// transports). It backs write-batching copy loops that must not issue
-// speculative reads or arm deadlines on record-framed streams.
+// ReadBuffered reports immediately-readable plaintext bytes. After the
+// one-time trojan header is out of the way this layer is a pass-through, so
+// the bufio layer beneath it is a truthful userspace queue and the count may
+// delegate to it. While the header is still pending (the server's read
+// header, or a TCP client's first write), lower bytes may be only part of
+// that header and the next Read could still block, so the hint stays zero.
+// It backs write-batching copy loops that must not issue speculative reads
+// or arm deadlines on record-framed streams.
 func (c *Conn) ReadBuffered() int {
+	if c.metadata.IsClient {
+		if c.metadata.Network == "tcp" && !c.onceWrite.Load() {
+			return 0
+		}
+	} else if !c.readHeaderDone.Load() {
+		return 0
+	}
 	return netproxy.ReadBuffered(c.Conn)
 }
 

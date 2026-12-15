@@ -65,6 +65,67 @@ func rbRead(t *testing.T, conn io.Reader, p []byte) int {
 	return n
 }
 
+// rbHintConn exposes a fixed buffered hint from the layer below a VLESS conn;
+// only whether the hint is forwarded matters in the tests that use it.
+type rbHintConn struct {
+	rbScript
+	hint int
+}
+
+func (c *rbHintConn) ReadBuffered() int { return c.hint }
+
+// TestConnReadBufferedWaitsForHeaderAndUDPFraming pins the conditions under
+// which a transparent VLESS stream may forward the lower buffer's count: the
+// response/request header must be consumed and the stream must not be
+// frame-prefixed UDP. Before that the lower bytes may be a partial header or
+// datagram and the next Read can still block.
+func TestConnReadBufferedWaitsForHeaderAndUDPFraming(t *testing.T) {
+	plaintext := []byte("vless plaintext")
+	wire := append([]byte{0, 0}, plaintext...)
+	lower := &rbHintConn{hint: 4096}
+	lower.script = bytes.Clone(wire)
+	conn := &Conn{
+		Conn: lower,
+		metadata: Metadata{Metadata: vmess.Metadata{
+			Metadata: protocol.Metadata{IsClient: true},
+			Network:  "tcp",
+		}},
+		cmdKey: make([]byte, 16),
+	}
+	if got := conn.ReadBuffered(); got != 0 {
+		t.Fatalf("ReadBuffered() before the header = %d, want 0", got)
+	}
+	if got := netproxy.ReadBuffered(conn); got != 0 {
+		t.Fatalf("netproxy.ReadBuffered() before the header = %d, want 0", got)
+	}
+	buf := make([]byte, 1)
+	if n, err := conn.Read(buf); err != nil || n != 1 || buf[0] != 'v' {
+		t.Fatalf("first Read = %q, %v, want \"v\"", buf[:n], err)
+	}
+	if got := conn.ReadBuffered(); got != lower.hint {
+		t.Fatalf("ReadBuffered() after the header = %d, want %d", got, lower.hint)
+	}
+	if got := netproxy.ReadBuffered(conn); got != lower.hint {
+		t.Fatalf("netproxy.ReadBuffered() after the header = %d, want %d", got, lower.hint)
+	}
+
+	udp := &Conn{
+		Conn: &rbHintConn{hint: 4096},
+		metadata: Metadata{Metadata: vmess.Metadata{
+			Metadata: protocol.Metadata{IsClient: true},
+			Network:  "udp",
+		}},
+		cmdKey: make([]byte, 16),
+	}
+	udp.readHeaderDone = true
+	if got := udp.ReadBuffered(); got != 0 {
+		t.Fatalf("ReadBuffered() with framed UDP = %d, want 0", got)
+	}
+	if got := netproxy.ReadBuffered(udp); got != 0 {
+		t.Fatalf("netproxy.ReadBuffered() with framed UDP = %d, want 0", got)
+	}
+}
+
 // TestConnReadBufferedForwardsBufferedReader pins the dialer's shape: the
 // VLESS layer reads the response header and then passes Reads straight
 // through to the buffered reader beneath it, so the hint must equal exactly

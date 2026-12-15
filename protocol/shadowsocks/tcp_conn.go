@@ -238,13 +238,15 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 	return n, nil
 }
 
-// ReadBuffered reports immediately-readable plaintext bytes: the decrypted
-// payload a partial Read left in this conn, plus whatever the wrapped conn
-// already holds (the bufio layer owns the userspace queue for TLS
-// transports). It backs write-batching copy loops that must not issue
-// speculative reads or arm deadlines on record-framed streams. Without it
-// the generic netproxy.ReadBuffered walk stops at this type and reports
-// zero even with a whole decrypted chunk pending.
+// ReadBuffered reports the decrypted plaintext bytes this conn already
+// holds in leftToRead and can return from its next Read without touching the
+// wrapped conn. It deliberately does not add bytes buffered below: this
+// layer's AEAD chunk framing means those bytes may be only part of the next
+// wire chunk, so the next Read could still block waiting for the rest. It
+// backs write-batching copy loops that must not issue speculative reads or
+// arm deadlines on record-framed streams. Without it the generic
+// netproxy.ReadBuffered walk stops at this type and reports zero even with a
+// whole decrypted chunk pending.
 //
 // leftToRead is guarded by readMutex, which Read holds for its whole
 // duration, so the remainder is probed with TryLock. A Read in flight has
@@ -259,7 +261,7 @@ func (c *TCPConn) ReadBuffered() int {
 		own = len(c.leftToRead) - c.indexToRead
 		c.readMutex.Unlock()
 	}
-	return own + netproxy.ReadBuffered(c.Conn)
+	return own
 }
 
 func (c *TCPConn) borrowReadLengthFrame() []byte {

@@ -136,18 +136,11 @@ func rbRead(t *testing.T, vc *Conn, p []byte) int {
 	return n
 }
 
-// TestConnReadBufferedCountsTlsBuffersAfterDirectHandoff covers the state in
-// which this layer holds handed-over plaintext between Reads: after a
-// commandPaddingDirect frame the outer TLS conn's record buffers (input and
-// rawInput) are drained through Read, and a small Read leaves the rest of
-// them pending here. The hint must equal exactly those bytes, and a Read of
-// that many bytes must be served without touching the overlay. Before that
-// frame rawInput is still ciphertext, so only input counts there.
-// TestConnReadBufferedLeavesRawInputOutBeforeHandoff covers the streams that
-// never drain rawInput: one that stays framed and one that ends in
-// commandPaddingEnd. There rawInput is the outer TLS conn's ciphertext, so
-// it must stay out of the hint; input is decrypted and counts throughout.
-func TestConnReadBufferedLeavesRawInputOutBeforeHandoff(t *testing.T) {
+// TestConnReadBufferedReportsNothingWhileFramed covers the streams that keep
+// Vision framing: input and rawInput refer to TLS state the overlay reads
+// through, not bytes the next Read may return directly, so the layer-local
+// hint stays zero throughout.
+func TestConnReadBufferedReportsNothingWhileFramed(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		command byte
@@ -165,16 +158,17 @@ func TestConnReadBufferedLeavesRawInputOutBeforeHandoff(t *testing.T) {
 			vc := rbVisionConn(overlay, underlay, "tlsbuffer", "ciphertext-in-progress")
 			buf := make([]byte, 16)
 
-			rbCheckBuffered(t, "before the first Read", vc, len("tlsbuffer"))
+			rbCheckBuffered(t, "before the first Read", vc, 0)
 			if got := rbRead(t, vc, buf); string(buf[:got]) != "first" {
 				t.Fatalf("first Read = %q, want first", buf[:got])
 			}
-			rbCheckBuffered(t, "after the first frame", vc, len("tlsbuffer"))
+			rbCheckBuffered(t, "after the first frame", vc, 0)
 			if got := rbRead(t, vc, buf[:4]); string(buf[:got]) != "sec-" {
 				t.Fatalf("second Read = %q, want sec-", buf[:got])
 			}
-			// The command of the last frames is parsed by now.
-			rbCheckBuffered(t, "after the padding command took effect", vc, len("tlsbuffer"))
+			// The command of the last frames is parsed by now, but these
+			// streams never enter pass-through mode.
+			rbCheckBuffered(t, "after the padding command took effect", vc, 0)
 		})
 	}
 }
@@ -189,8 +183,9 @@ func TestConnReadBufferedCountsTlsBuffersAfterDirectHandoff(t *testing.T) {
 	buf := make([]byte, 64)
 	var got []byte
 
-	// The direct frame is not parsed yet: rawInput is ciphertext here.
-	rbCheckBuffered(t, "before the first Read", vc, len("tlsbuffer"))
+	// The direct frame is not parsed yet: input and rawInput are still TLS
+	// state the framing path reads through, so neither counts.
+	rbCheckBuffered(t, "before the first Read", vc, 0)
 	if overlay.reads != 0 || underlay.reads != 0 {
 		t.Fatalf("ReadBuffered touched a conn: overlay reads = %d, underlay reads = %d", overlay.reads, underlay.reads)
 	}
@@ -201,7 +196,9 @@ func TestConnReadBufferedCountsTlsBuffersAfterDirectHandoff(t *testing.T) {
 	}
 	reads := overlay.reads
 	overlay.frozen = true
-	rbCheckBuffered(t, "after 4 of the framed content", vc, len("tlsbuffer")+len("rawbuffer"))
+	// The direct frame still has content pending, so its frame bytes must be
+	// read before the TLS buffers this conn holds become the next Read.
+	rbCheckBuffered(t, "after 4 of the framed content", vc, 0)
 	if overlay.reads != reads {
 		t.Fatalf("ReadBuffered read the overlay: reads = %d, want %d", overlay.reads, reads)
 	}
@@ -214,7 +211,8 @@ func TestConnReadBufferedCountsTlsBuffersAfterDirectHandoff(t *testing.T) {
 	if string(got) != "framed" {
 		t.Fatalf("after the frame content = %q, want framed", got)
 	}
-	rbCheckBuffered(t, "after the frame content", vc, len("tlsbuffer")+len("rawbuffer"))
+	// Its trailing padding is still pending.
+	rbCheckBuffered(t, "after the frame content", vc, 0)
 
 	// A zero-length Read steps over the frame's trailing padding (one
 	// overlay read) without drawing from the TLS buffers, so the hint is
@@ -259,14 +257,17 @@ func TestConnReadBufferedCountsTlsBuffersAfterDirectHandoff(t *testing.T) {
 	}
 }
 
-// TestConnReadBufferedAddsOverlayBehindBufferedReader composes the conn's
-// own TLS buffers with the bufio layer under the VLESS overlay, in the shape
-// the relay sees, and drains a whole stream on a positive hint without one
-// extra read of the raw underlay.
-func TestConnReadBufferedAddsOverlayBehindBufferedReader(t *testing.T) {
+// TestConnReadBufferedCountsOnlyOwnTlsBuffersAfterDirectFrame pins the
+// layer-local contract with a bufio reader under the VLESS overlay: while the
+// direct frame's content/padding is pending, and while the conn's own TLS
+// buffers are pending, bytes buffered below are never added. Only the conn's
+// own input/rawInput count, and once reads go direct the raw underlay is the
+// source.
+func TestConnReadBufferedCountsOnlyOwnTlsBuffersAfterDirectFrame(t *testing.T) {
 	var wire bytes.Buffer
 	rbFrame(&wire, rbUUID, commandPaddingContinue, nil, []byte{7, 8})
 	rbFrame(&wire, nil, commandPaddingDirect, []byte("framed"), []byte{9})
+	wire.WriteString("tail")
 	under := &rbScript{script: wire.Bytes()}
 	buffered := netproxy.ForceBufferedReaderConn(under, 32<<10)
 	underlay := &rbScript{script: []byte("underlay")}
@@ -278,32 +279,55 @@ func TestConnReadBufferedAddsOverlayBehindBufferedReader(t *testing.T) {
 	if under.reads != 1 {
 		t.Fatalf("first Read: underlay reads = %d, want 1 (bufio pulled the stream)", under.reads)
 	}
-	own := len("tlsbuffer") + len("rawbuffer")
-	if overlayHint := buffered.ReadBuffered(); overlayHint == 0 || vc.ReadBuffered() != own+overlayHint {
-		t.Fatalf("ReadBuffered() = %d, want own %d + overlay %d", vc.ReadBuffered(), own, overlayHint)
+	if buffered.ReadBuffered() == 0 {
+		t.Fatal("bufio layer reports nothing buffered; the test needs bytes queued below")
 	}
+	rbCheckBuffered(t, "while the direct frame content is pending", vc, 0)
+
+	got = append(got, buf[:rbRead(t, vc, buf[:3])]...)
+	if string(got) != "framed" {
+		t.Fatalf("after the frame content = %q, want framed", got)
+	}
+	rbCheckBuffered(t, "while the direct frame padding is pending", vc, 0)
+
+	if n, err := vc.Read(buf[:0]); n != 0 || err != nil {
+		t.Fatalf("zero-length Read = %d, %v, want 0, nil", n, err)
+	}
+	own := len("tlsbuffer") + len("rawbuffer")
+	rbCheckBuffered(t, "with the conn's own TLS buffers pending", vc, own)
 
 	under.frozen = true
-	for vc.ReadBuffered() > 0 {
-		n := min(len(buf), vc.ReadBuffered())
-		got = append(got, buf[:rbRead(t, vc, buf[:n])]...)
-	}
+	reads := under.reads
+	got = append(got, buf[:rbRead(t, vc, buf[:vc.ReadBuffered()])]...)
 	if string(got) != "framedtlsbufferrawbuffer" {
-		t.Fatalf("relayed %q while the hint stayed positive", got)
+		t.Fatalf("after draining own buffers = %q", got)
 	}
-	rbCheckBuffered(t, "after the relay loop", vc, 0)
-	if buffered.ReadBuffered() != 0 {
-		t.Fatalf("bufio layer still reports %d bytes", buffered.ReadBuffered())
+	if under.reads != reads {
+		t.Fatalf("draining own buffers read the overlay: reads = %d, want %d", under.reads, reads)
 	}
-	if under.reads != 1 || underlay.reads != 0 {
-		t.Fatalf("relay loop read a raw conn: underlay reads = %d, overlay underlay reads = %d", underlay.reads, under.reads)
+	rbCheckBuffered(t, "after draining own buffers", vc, 0)
+	if buffered.ReadBuffered() == 0 {
+		t.Fatal("bufio layer reports nothing buffered; trailing bytes should be queued")
+	}
+
+	got = append(got, buf[:rbRead(t, vc, buf[:len("underlay")])]...)
+	if string(got) != "framedtlsbufferrawbufferunderlay" {
+		t.Fatalf("after the direct read = %q", got)
+	}
+	if under.reads != 1 || underlay.reads != 1 {
+		t.Fatalf("direct read: overlay reads = %d, underlay reads = %d; want 1, 1", under.reads, underlay.reads)
+	}
+	if !vc.reader.directRead {
+		t.Fatal("reads did not switch to the raw underlay")
 	}
 }
 
-// TestConnReadBufferedFollowsOverlayUntilHandoff covers the plain framed
-// phase (no TLS buffers involved): the hint is exactly what the overlay's
-// buffered layer holds, through the commandPaddingEnd handoff.
-func TestConnReadBufferedFollowsOverlayUntilHandoff(t *testing.T) {
+// TestConnReadBufferedStopsFramingAndForwardsOverlayAfterHandoff covers the
+// commandPaddingEnd handoff: while the end frame's content/padding is still
+// being read the layer remains framed and reports zero, even with bytes
+// buffered in the overlay; once the handoff has switched to pass-through,
+// the overlay's buffered bytes are forwarded.
+func TestConnReadBufferedStopsFramingAndForwardsOverlayAfterHandoff(t *testing.T) {
 	var wire bytes.Buffer
 	rbFrame(&wire, rbUUID, commandPaddingContinue, nil, []byte{7, 8})
 	rbFrame(&wire, nil, commandPaddingEnd, []byte("framed"), []byte{9})
@@ -319,8 +343,28 @@ func TestConnReadBufferedFollowsOverlayUntilHandoff(t *testing.T) {
 	if under.reads != 1 {
 		t.Fatalf("first Read: underlay reads = %d, want 1 (bufio pulled the stream)", under.reads)
 	}
-	if overlayHint := buffered.ReadBuffered(); overlayHint == 0 || vc.ReadBuffered() != overlayHint {
-		t.Fatalf("ReadBuffered() = %d, want the overlay's %d", vc.ReadBuffered(), overlayHint)
+	if buffered.ReadBuffered() == 0 {
+		t.Fatal("bufio layer reports nothing buffered; the test needs bytes queued below")
+	}
+	rbCheckBuffered(t, "while the end frame content is pending", vc, 0)
+
+	got = append(got, buf[:rbRead(t, vc, buf[:3])]...)
+	if string(got) != "framed" {
+		t.Fatalf("after the end frame content = %q, want framed", got)
+	}
+	rbCheckBuffered(t, "while the end frame padding is pending", vc, 0)
+
+	// This Read consumes the trailing padding, switches to pass-through, and
+	// returns the first pass-through bytes from the overlay buffer.
+	got = append(got, buf[:rbRead(t, vc, buf[:4])]...)
+	if string(got) != "framedover" {
+		t.Fatalf("after the handoff read = %q, want framedover", got)
+	}
+	if buffered.ReadBuffered() == 0 {
+		t.Fatal("bufio layer reports nothing buffered after the handoff")
+	}
+	if got, want := vc.ReadBuffered(), buffered.ReadBuffered(); got != want {
+		t.Fatalf("ReadBuffered() after the handoff = %d, want the overlay's %d", got, want)
 	}
 
 	under.frozen = true
@@ -382,6 +426,7 @@ func TestConnReadBufferedDoesNotWaitBehindInFlightRead(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("parked Read never returned")
 	}
-	// This stream never reached the handoff, so rawInput is still ciphertext.
-	rbCheckBuffered(t, "after the parked Read returned", vc, len("tlsbuffer"))
+	// This stream never reached the handoff, so it stays framed and reports
+	// nothing even though input and rawInput hold bytes.
+	rbCheckBuffered(t, "after the parked Read returned", vc, 0)
 }

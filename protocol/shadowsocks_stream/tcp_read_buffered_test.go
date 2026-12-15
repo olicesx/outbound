@@ -65,6 +65,37 @@ func rbRead(t *testing.T, conn *TcpConn, p []byte) int {
 	return n
 }
 
+// rbHintConn exposes a fixed buffered hint from the layer below the stream
+// cipher; only how many of those bytes survive the IV boundary matters.
+type rbHintConn struct {
+	rbScript
+	hint int
+}
+
+func (c *rbHintConn) ReadBuffered() int { return c.hint }
+
+// TestTcpConnReadBufferedRequiresPayloadAfterIV pins the transparent layer's
+// forwarding edge: before the stream IV has been consumed a lower buffer
+// holding only the IV (or less) would still make the next Read wait for at
+// least one payload byte, so the hint is zero until the IV is present and
+// only the bytes after it are reported.
+func TestTcpConnReadBufferedRequiresPayloadAfterIV(t *testing.T) {
+	_, decryptor := encryptedStream(t, "aes-256-cfb", []byte("payload"))
+	ivLen := decryptor.InfoIVLen()
+	lower := &rbHintConn{hint: ivLen}
+	conn := NewTcpConn(lower, decryptor)
+	if got := conn.ReadBuffered(); got != 0 {
+		t.Fatalf("ReadBuffered() with only the IV buffered = %d, want 0", got)
+	}
+	if got := netproxy.ReadBuffered(conn); got != 0 {
+		t.Fatalf("netproxy.ReadBuffered() with only the IV buffered = %d, want 0", got)
+	}
+	lower.hint = ivLen + 7
+	if got := conn.ReadBuffered(); got != 7 {
+		t.Fatalf("ReadBuffered() with IV plus 7 payload bytes = %d, want 7", got)
+	}
+}
+
 // TestTcpConnReadBufferedForwardsBufferedReader pins the dialer's shape: a
 // BufferedReaderConn beneath a layer that keeps nothing itself. The hint
 // must equal exactly the plaintext the bufio layer holds, and a Read of

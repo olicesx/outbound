@@ -175,12 +175,14 @@ func TestTCPConnReadBufferedReportsChunkRemainder(t *testing.T) {
 	}
 }
 
-// TestTCPConnReadBufferedAddsUnderlayBehindBufferedReader composes the
-// conn's own remainder with the bufio layer the dialer installs beneath it,
-// in the shape the relay sees: ReadBuffered must never drop below the conn's
-// own share, and a relay-style loop that reads while the hint is positive
-// must drain the whole stream without one extra underlay read.
-func TestTCPConnReadBufferedAddsUnderlayBehindBufferedReader(t *testing.T) {
+// TestTCPConnReadBufferedIgnoresUnderlayBehindBufferedReader pins the
+// layer-local contract for the AEAD chunk layer: the dialer installs a bufio
+// reader beneath it, but bytes in that buffer may be only part of the next
+// wire chunk, so ReadBuffered reports just the decrypted remainder this conn
+// holds. A relay loop that reads while the hint is positive drains that
+// remainder, then the next Read refills the next chunk through the framing
+// layer without over-reporting the lower buffer.
+func TestTCPConnReadBufferedIgnoresUnderlayBehindBufferedReader(t *testing.T) {
 	const c1, c2 = 3000, 5000
 	_, under, _ := rbServerConn(t, rbChunk('A', c1), rbChunk('B', c2))
 	conf := ciphers.AeadCiphersConf["aes-256-gcm"]
@@ -203,9 +205,10 @@ func TestTCPConnReadBufferedAddsUnderlayBehindBufferedReader(t *testing.T) {
 		t.Fatalf("underlay reads = %d, want 1 (bufio pulled the stream)", under.reads)
 	}
 	own := c1
-	if bufferedHint := buffered.ReadBuffered(); bufferedHint == 0 || server.ReadBuffered() != own+bufferedHint {
-		t.Fatalf("ReadBuffered() = %d, want own %d + underlay %d", server.ReadBuffered(), own, bufferedHint)
+	if bufferedHint := buffered.ReadBuffered(); bufferedHint == 0 {
+		t.Fatal("bufio layer reports nothing buffered; the test needs a pre-filled buffer")
 	}
+	rbCheckBuffered(t, "with the first chunk's remainder pending", server, own)
 
 	under.frozen = true
 	var got []byte
@@ -214,14 +217,19 @@ func TestTCPConnReadBufferedAddsUnderlayBehindBufferedReader(t *testing.T) {
 		n := min(len(buf), server.ReadBuffered())
 		got = append(got, buf[:rbRead(t, server, buf[:n])]...)
 	}
-	if len(got) != c1+c2 {
-		t.Fatalf("relayed %d bytes while the hint stayed positive, want %d", len(got), c1+c2)
+	if len(got) != c1 {
+		t.Fatalf("relayed %d bytes while the hint stayed positive, want the conn's own %d", len(got), c1)
 	}
 	rbCheckBuffered(t, "after the relay loop", server, 0)
-	if buffered.ReadBuffered() != 0 {
-		t.Fatalf("bufio layer still reports %d bytes", buffered.ReadBuffered())
+	if buffered.ReadBuffered() == 0 {
+		t.Fatal("bufio layer reports nothing buffered; the next chunk should still be queued")
 	}
+
+	// The hint is empty, but the next Read still pulls the queued next chunk
+	// through the framing layer and leaves its decrypted remainder pending.
+	got = append(got, buf[:rbRead(t, server, buf[:1])]...)
 	if under.reads != 1 {
-		t.Fatalf("relay loop read the underlay: reads = %d, want 1", under.reads)
+		t.Fatalf("next chunk read the underlay: reads = %d, want 1 (bufio already held it)", under.reads)
 	}
+	rbCheckBuffered(t, "after the first byte of the next chunk", server, c2-1)
 }

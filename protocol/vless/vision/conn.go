@@ -107,24 +107,26 @@ func (vc *Conn) Read(b []byte) (int, error) {
 	return vc.read(b)
 }
 
-// ReadBuffered reports immediately-readable plaintext bytes. Two sources
-// count:
+// ReadBuffered reports immediately-readable plaintext bytes. The count is
+// layer-local: Vision frames its stream until the handoff to direct copying,
+// so while a frame is being parsed or its content is pending the next Read
+// can block on the stream even if the layer below has buffered bytes, and
+// nothing below is reported.
 //
-//   - the bytes this conn still holds from the outer TLS conn's record
-//     buffers after a commandPaddingDirect handoff (input and rawInput are
-//     drained by Read before it goes direct, and a small Read leaves the
-//     rest of them pending here). Before that handoff rawInput is
-//     ciphertext the TLS layer has not decrypted yet, often less than one
-//     record, so a Read would still wait for the socket: those bytes are
-//     not reported;
-//   - whatever the conn currently being read through already holds: the
-//     VLESS overlay (and the bufio layer under it) before the handoff, the
-//     raw underlay once reads go direct.
+//   - Once the commandPaddingDirect frame has been parsed and its remaining
+//     frame content and padding are consumed, the bytes this conn still
+//     holds in the outer TLS record buffers (input and rawInput) are the
+//     next bytes Read returns. They count until Read drains them.
+//   - Once reads go direct (commandPaddingEnd, or after the direct handoff
+//     finishes) this layer is a pass-through to the VLESS overlay or the raw
+//     underlay; only then may its buffered bytes be forwarded.
 //
-// It backs write-batching copy loops that must not issue speculative reads
-// or arm deadlines on record-framed streams. Without it the generic
-// netproxy.ReadBuffered walk stops at this type (PacketConn embeds it) and
-// reports zero for every Vision stream.
+// Before that handoff input still refers to TLS state the framing path reads
+// through, and rawInput may be ciphertext of a partial record, so neither
+// is reported. It backs write-batching copy loops that must not issue
+// speculative reads or arm deadlines on record-framed streams. Without it
+// the generic netproxy.ReadBuffered walk stops at this type (PacketConn
+// embeds it) and reports zero for every Vision stream.
 //
 // The handoff state is guarded by muRead, which Read holds for its whole
 // duration, so it is probed with TryLock; a Read parked in the underlay
@@ -133,23 +135,29 @@ func (vc *Conn) Read(b []byte) (int, error) {
 // BufferedReaderConn.ReadBuffered does for a read in flight.
 func (vc *Conn) ReadBuffered() int {
 	own := 0
-	src := vc.overlayConn
+	var src netproxy.Conn
 	if vc.muRead.TryLock() {
-		if vc.input != nil {
-			own += vc.input.Len()
-		}
-		// Until the commandPaddingDirect handoff drains rawInput, it holds
-		// ciphertext of records the TLS layer has not decrypted yet, often a
-		// partial one: the next Read would wait for the socket.
-		if vc.readLastCommand == commandPaddingDirect && !vc.rawInputDrained {
-			if rawInput := vc.rawInput.get(); rawInput != nil {
-				own += rawInput.Len()
+		if vc.readLastCommand == commandPaddingDirect &&
+			vc.readRemainingContent == 0 && vc.readRemainingPadding == 0 {
+			if vc.input != nil {
+				own += vc.input.Len()
+			}
+			if !vc.rawInputDrained {
+				if rawInput := vc.rawInput.get(); rawInput != nil {
+					own += rawInput.Len()
+				}
 			}
 		}
-		if vc.reader != nil && vc.reader.directRead {
-			src = vc.Conn
+		if vc.toReadDirect {
+			src = vc.overlayConn
+			if vc.reader != nil && vc.reader.directRead {
+				src = vc.Conn
+			}
 		}
 		vc.muRead.Unlock()
+	}
+	if src == nil {
+		return own
 	}
 	return own + netproxy.ReadBuffered(src)
 }

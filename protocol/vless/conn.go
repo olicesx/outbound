@@ -1,6 +1,3 @@
-// protocol spec:
-// https://trojan-gfw.github.io/trojan/protocol
-
 package vless
 
 import (
@@ -133,11 +130,9 @@ func (c *Conn) reqHeader() (buf []byte) {
 }
 
 func (c *Conn) Write(b []byte) (n int, err error) {
-	// logrus.Println("VLESS CONN WRITE", hex.EncodeToString(b))
 	c.writeMutex.Lock()
 	defer c.writeMutex.Unlock()
 	if c.metadata.Network == "udp" && c.metadata.Flow != XRV {
-		// logrus.Println("!!!", "UDP, write")
 		var bLen [2]byte
 		binary.BigEndian.PutUint16(bLen[:], uint16(len(b)))
 		if _, err = c.write(bLen[:]); err != nil {
@@ -171,10 +166,6 @@ func (c *Conn) Read(b []byte) (n int, err error) {
 	defer c.readMutex.Unlock()
 
 	if c.metadata.Network == "udp" && c.metadata.Flow != XRV {
-		// logrus.Println("!!!", "UDP, read")
-		// defer func() {
-		// 	logrus.Println("READ", n, err)
-		// }()
 		var bLen [2]byte
 		if _, err = io.ReadFull(&netproxy.ReadWrapper{ReadFunc: c.read}, bLen[:]); err != nil {
 			return 0, err

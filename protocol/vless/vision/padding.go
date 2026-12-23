@@ -28,7 +28,6 @@ func ApplyPaddingFromPool(p []byte, command byte, userUUID []byte, longPadding b
 	contentLen := int32(len(p))
 	var paddingLen int32
 	if contentLen < 900 && longPadding {
-		//logrus.Debugln("long padding")
 		paddingLen = fastrand.Int31n(500) + 900 - contentLen
 	} else {
 		paddingLen = fastrand.Int31n(256)
@@ -50,7 +49,6 @@ func ApplyPaddingFromPool(p []byte, command byte, userUUID []byte, longPadding b
 	if paddingLen > 0 {
 		_, _ = fastrand.Read(frame[start:])
 	}
-	// logrus.Debugln("XTLS Vision write padding2: command=%d, payloadLen=%d, paddingLen=%d", command, contentLen, paddingLen)
 	return frame
 }
 

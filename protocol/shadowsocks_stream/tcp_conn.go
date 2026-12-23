@@ -67,7 +67,6 @@ func (c *TcpConn) Read(b []byte) (n int, err error) {
 		if err != nil {
 			return 0, fmt.Errorf("invalid ivLen:%v, actual length:%v: %w", ivLen, n, err)
 		}
-		//log.Println("n1", n)
 		iv := buf[:ivLen]
 		if err = c.cipher.InitDecrypt(iv); err != nil {
 			return 0, err
@@ -89,7 +88,6 @@ func (c *TcpConn) Read(b []byte) (n int, err error) {
 		}
 		n = copy(b, buf[ivLen:n])
 		c.cipher.Decrypt(b[:n], b[:n])
-		//log.Println("n2", n)
 	} else {
 		n, err = c.Conn.Read(b)
 		if err != nil {

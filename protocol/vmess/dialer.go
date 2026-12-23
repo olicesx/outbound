@@ -43,7 +43,6 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 	if err != nil {
 		return nil, err
 	}
-	//log.Trace("vmess.NewDialer: metadata: %v, password: %v", metadata, password)
 	// protocol.Header is an exported API: a caller passing a non-string
 	// Feature1 must get an error, not a panic inside NewDialer.
 	grpcServiceName, ok := header.Feature1.(string)

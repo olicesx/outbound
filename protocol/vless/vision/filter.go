@@ -96,7 +96,6 @@ func (vc *Conn) filterTLSLocked(buffer []byte) (index int) {
 			if buffer[0] == 22 && buffer[1] == 3 && buffer[2] == 3 {
 				vc.isTLS = true
 				if buffer[5] == tlsHandshakeTypeServerHello {
-					//logrus.Infof("isTLS12orAbove")
 					vc.remainingServerHello = binary.BigEndian.Uint16(buffer[index+3:]) + 5
 					vc.isTLS12orAbove = true
 					if lenP-index >= 79 && vc.remainingServerHello >= 79 {
@@ -142,18 +141,12 @@ func (vc *Conn) filterTLSLocked(buffer []byte) (index int) {
 			if ok && cs != "TLS_AES_128_CCM_8_SHA256" {
 				vc.enableXTLS = true
 			}
-			// logrus.Infof("XTLS Vision found TLS 1.3, packetLength=%d， CipherSuite=%s", lenP, cs)
 			vc.packetsToFilter = 0
 			return
 		} else if vc.remainingServerHello <= 0 {
-			// logrus.Infof("XTLS Vision found TLS 1.2, packetLength=%d", lenP)
 			vc.packetsToFilter = 0
 			return
 		}
-		// logrus.Infof("XTLS Vision found inconclusive server hello, packetLength=%d, remainingServerHelloBytes=%d", lenP, vc.remainingServerHello)
 	}
-	// if vc.packetsToFilter <= 0 {
-	// 	logrus.Infof("XTLS Vision stop filtering")
-	// }
 	return
 }

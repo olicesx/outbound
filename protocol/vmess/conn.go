@@ -255,7 +255,6 @@ func (c *Conn) seal(b []byte) sealedFrame {
 
 	c.writeBodyCipher.Seal(frame[sizeSize:sizeSize], c.writeNonceGenerator(), b, nil)
 	_, _ = fastrand.Read(frame[len(frame)-int(paddingSize):])
-	//log.Warn("write: size: %v, padding: %v", encryptedSize+paddingSize, paddingSize)
 	return sealedFrame{data: frame, borrowed: borrowed}
 }
 
@@ -452,7 +451,6 @@ func (c *Conn) write(b []byte) (n int, err error) {
 		frame.release()
 		return 0, werr
 	}
-	//log.Trace("vmess: write len(b)=%v", len(b))
 	switch c.metadata.Network {
 	case "tcp":
 		return c.writeStream(b, encRespHeader)
@@ -492,8 +490,11 @@ func (c *Conn) writePackets(datas [][]byte, release []pool.PB) (n int, err error
 	for _, d := range datas {
 		if sizeSize+len(d)+overhead+maxPadding > 0xffff {
 			// The chunk size parser encodes uint16 only; a larger datagram
-			// would silently wrap and corrupt the stream.
-			return 0, fmt.Errorf("vmess udp chunk too large: %d", len(d))
+			// would silently wrap and corrupt the stream. As on the single
+			// write path, this drops only the datagram: an untyped error would
+			// retire the whole UDP session.
+			return 0, fmt.Errorf("vmess: udp datagram of %d bytes exceeds the 16-bit chunk length field: %w",
+				len(d), netproxy.DatagramDropped(io.ErrShortBuffer))
 		}
 		total += sizeSize + len(d) + overhead + maxPadding
 	}
@@ -688,7 +689,6 @@ func (c *Conn) readSize() (size uint16, padding uint16, err error) {
 	if err != nil {
 		return size, padding, err
 	}
-	//log.Warn("read: size: %v, padding: %v", size, padding)
 	return size, padding, nil
 }
 

@@ -34,7 +34,6 @@ type readWrapper struct {
 
 func (r *readWrapper) Read(p []byte) (n int, err error) {
 	if r.directRead {
-		// logrus.Println("direct read")
 		return r.vision.Conn.Read(p)
 	}
 	return r.vision.overlayConn.Read(p)
@@ -46,7 +45,6 @@ type writeWrapper struct {
 }
 
 func (w *writeWrapper) Write(p []byte) (int, error) {
-	// logrus.Println("write wrapper", "w.writeDirect", w.writeDirect)
 	if w.writeDirect {
 		return w.vision.Conn.Write(p)
 	}
@@ -195,14 +193,12 @@ func isTCPConnUnixConn(conn any) bool {
 // getUnderlayTCPConnUnixConn gets the underlay TCPConn and UnixConn.
 // Use it carefully!
 func getUnderlayTCPConnUnixConn(conn any) (any, bool) {
-	// log.Printf("Type: %T", conn)
 	val := reflect.ValueOf(conn)
 	for {
 		if !val.IsValid() {
 			return conn, false
 		}
 		if val.CanInterface() && isTCPConnUnixConn(val.Interface()) {
-			// log.Printf("Type: %T", val.Interface())
 			return val.Interface(), true
 		}
 		switch val.Kind() {
@@ -256,7 +252,6 @@ func (vc *Conn) WriteTo(w io.Writer) (n int64, err error) {
 		dst, isWriter := w_.(io.Writer)
 		if isWriterTo && isWriter {
 			_n, err := wt.WriteTo(dst)
-			// log.Println("Read", n, _n)
 			return n + _n, err
 		}
 	}
@@ -385,7 +380,6 @@ func (vc *Conn) read(b []byte) (int, error) {
 func (vc *Conn) Write(p []byte) (int, error) {
 	vc.muWrite.Lock()
 	defer vc.muWrite.Unlock()
-	// logrus.Println("VISION CONN WRITE", hex.EncodeToString(p), "vc.writeFilterApplicationData", vc.writeFilterApplicationData)
 	if vc.writeFilterApplicationData {
 		err := vc.write(p)
 		if err != nil {
@@ -409,43 +403,15 @@ func (vc *Conn) flushHandshakeIfNeeded() error {
 	return vc.write(nil)
 }
 
-// // ReadFrom implements io.ReaderFrom.
-// func (vc *Conn) ReadFrom(r io.Reader) (n int64, err error) {
-// 	if !vc.writer.writeDirect {
-// 		b := pool.Get(4096)
-// 		for {
-// 			_n, err := r.Read(b)
-// 			if err != nil {
-// 				b.Put()
-// 				return n, err
-// 			}
-// 			if _, err = vc.Write(b[:_n]); err != nil {
-// 				b.Put()
-// 				return n, err
-// 			}
-// 			n += int64(_n)
-// 			if vc.writer.writeDirect {
-// 				b.Put()
-// 				break
-// 			}
-// 		}
-// 	}
-// 	// It is safe to get the TCPConn here, because writeDirect == true.
-// 	conn, _ := getUnderlayTCPConnUnixConn(vc.Conn)
-//  // Unsafe
-// 	r_, _ := getUnderlayTCPConnUnixConn(r)
-// 	_n, err := conn.(io.ReaderFrom).ReadFrom(r_.(io.Reader))
-// 	// log.Println("Write", n, _n)
-// 	n += _n
-// 	return n, err
-// }
-
 // writePadding encodes one Vision frame ([UUID][command][contentLen][paddingLen][p][padding])
 // and writes it to w in a single Write call. Invariant: one Vision frame must
 // be emitted with one Write so the TLS transports below emit one TLS record per
 // frame instead of iout.MultiWrite splitting frames <= 4096 bytes into three
 // records.
 func writePadding(w io.Writer, p []byte, command byte, userUUID []byte, longPadding bool) error {
+	if len(p) > 0xffff {
+		return fmt.Errorf("vision: frame payload of %d bytes exceeds the 16-bit content length field", len(p))
+	}
 	frame := ApplyPaddingFromPool(p, command, userUUID, longPadding)
 	defer frame.Put()
 	_, err := iout.WriteFull(w, frame)
@@ -460,7 +426,6 @@ func (vc *Conn) write(p []byte) (err error) {
 			longPadding = true
 		} else {
 			vc.FilterTLS(p)
-			// logrus.Println("isTLS", vc.isTLS)
 			longPadding = vc.filterSnapshot().isTLS
 		}
 		if err = writePadding(vc.writer, p, commandPaddingContinue, vc.userUUID, longPadding); err != nil {
@@ -484,11 +449,16 @@ func (vc *Conn) write(p []byte) (err error) {
 	if vc.writeFilterApplicationData {
 		isCompleteAppData := isCompleteAppDataRecords(p)
 		p, p2 := ReshapeBytes(p)
+		if len(p2) > 0xffff {
+			// The frame length field is 16 bits. A larger second slice would
+			// wrap in ApplyPaddingFromPool and desynchronize the stream, so
+			// refuse before any part of this write is emitted.
+			return fmt.Errorf("vision: frame payload of %d bytes exceeds the 16-bit content length field", len(p2))
+		}
 		vc.FilterTLS(p)
 		if p2 != nil {
 			vc.FilterTLS(p2)
 		}
-		// logrus.Println("isTLS2:", vc.isTLS, len(p), len(p2))
 		sn := vc.filterSnapshot()
 		if !sn.isTLS {
 			// disable XTLS
@@ -552,9 +522,6 @@ func (vc *Conn) write(p []byte) (err error) {
 		}
 		return err
 	}
-	// if vc.toWriteDirect {
-	// 	// logrus.Infof("XTLS Vision Direct write, payloadLen=%d", len(p))
-	// }
 	_, err = vc.writer.Write(p)
 	return err
 }

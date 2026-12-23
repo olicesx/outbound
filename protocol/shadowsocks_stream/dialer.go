@@ -80,11 +80,16 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (netprox
 			return nil, err
 		}
 
-		c, err := d.nextDialer.DialContext(ctx, network, d.addr)
+		conn, err := d.nextDialer.DialContext(ctx, network, d.addr)
 		if err != nil {
 			return nil, fmt.Errorf("dial to %v error: %w", d.addr, err)
 		}
-		return NewUdpConn(c.(netproxy.PacketConn), ciph, target, d.addr), nil
+		pktConn, ok := conn.(netproxy.PacketConn)
+		if !ok {
+			_ = conn.Close()
+			return nil, fmt.Errorf("%w: %T does not implement PacketConn", netproxy.UnsupportedTunnelTypeError, conn)
+		}
+		return NewUdpConn(pktConn, ciph, target, d.addr), nil
 	default:
 		return nil, fmt.Errorf("%w: %v", netproxy.UnsupportedTunnelTypeError, network)
 	}

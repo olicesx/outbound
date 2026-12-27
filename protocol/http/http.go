@@ -95,7 +95,9 @@ func (s *HttpProxy) DialContext(ctx context.Context, network, addr string) (netp
 	}
 	switch magicNetwork.Network {
 	case "tcp":
-		return NewConn(ctx, s.dialer, s, addr, network), nil
+		// The IP version describes the flow's target, not the hop to the
+		// proxy, and would otherwise split the connection pool by it.
+		return NewConn(ctx, s.dialer, s, addr, magicNetwork.ServerNetwork("tcp")), nil
 	case "udp":
 		return nil, netproxy.UnsupportedTunnelTypeError
 	default:

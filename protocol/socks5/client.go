@@ -30,7 +30,7 @@ func (s *Socks5) DialContext(ctx context.Context, network, addr string) (netprox
 	}
 	switch magicNetwork.Network {
 	case "tcp":
-		c, err := s.dialer.DialContext(ctx, network, s.addr)
+		c, err := s.dialer.DialContext(ctx, magicNetwork.ServerNetwork("tcp"), s.addr)
 		if err != nil {
 			return nil, fmt.Errorf("[socks5]: dial to %s error: %w", s.addr, err)
 		}
@@ -45,12 +45,7 @@ func (s *Socks5) DialContext(ctx context.Context, network, addr string) (netprox
 		}
 		return c, nil
 	case "udp":
-		tcpNetwork := netproxy.MagicNetwork{
-			Network: "tcp",
-			Mark:    magicNetwork.Mark,
-			Mptcp:   magicNetwork.Mptcp,
-		}.Encode()
-		c, err := s.dialer.DialContext(ctx, tcpNetwork, s.addr)
+		c, err := s.dialer.DialContext(ctx, magicNetwork.ServerNetwork("tcp"), s.addr)
 		if err != nil {
 			return nil, fmt.Errorf("[socks5]: dial to %s error: %w", s.addr, err)
 		}
@@ -66,19 +61,16 @@ func (s *Socks5) DialContext(ctx context.Context, network, addr string) (netprox
 			return nil, err
 		}
 
-		buf := pool.Get(socks.MaxAddrLen)
-		defer pool.Put(buf)
-
-		uAddress := uAddr.String()
-		h, p, _ := net.SplitHostPort(uAddress)
-		// if returned bind ip is unspecified
-		if ip, err := netip.ParseAddr(h); err == nil && ip.IsUnspecified() {
-			// indicate using conventional addr
-			h, _, _ = net.SplitHostPort(s.addr)
-			uAddress = net.JoinHostPort(h, p)
+		uAddress, err := s.udpRelay(uAddr)
+		if err != nil {
+			_ = c.Close()
+			return nil, err
 		}
 
-		conn, err := s.dialer.DialContext(ctx, network, uAddress)
+		// The socket goes to the relay, whose family follows its own address.
+		// The IP version of the proxied flow describes its target, which
+		// travels inside every datagram, not this hop.
+		conn, err := s.dialer.DialContext(ctx, magicNetwork.ServerNetwork("udp"), uAddress)
 		if err != nil {
 			_ = c.Close()
 			return nil, fmt.Errorf("[socks5] dialudp to %s error: %w", uAddress, err)
@@ -94,6 +86,23 @@ func (s *Socks5) DialContext(ctx context.Context, network, addr string) (netprox
 	default:
 		return nil, fmt.Errorf("%w: %v", netproxy.UnsupportedTunnelTypeError, network)
 	}
+}
+
+// udpRelay returns the address to send datagrams to for the association the
+// server bound at bind. A wildcard BND.ADDR means the relay listens on the
+// proxy host itself; an empty host or a zero port names no relay at all.
+func (s *Socks5) udpRelay(bind socks.Addr) (string, error) {
+	host, port, err := net.SplitHostPort(bind.String())
+	if err != nil || host == "" || port == "0" {
+		return "", fmt.Errorf("[socks5] invalid UDP relay address %q", bind.String())
+	}
+	if ip, err := netip.ParseAddr(host); err == nil && ip.IsUnspecified() {
+		host, _, err = net.SplitHostPort(s.addr)
+		if err != nil || host == "" {
+			return "", fmt.Errorf("[socks5] invalid proxy address %q for the UDP relay", s.addr)
+		}
+	}
+	return net.JoinHostPort(host, port), nil
 }
 
 // connect takes an existing connection to a socks5 proxy server and

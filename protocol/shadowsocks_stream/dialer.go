@@ -56,7 +56,7 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (netprox
 			return nil, err
 		}
 
-		conn, err := d.DialTcpTransport(ctx, network)
+		conn, err := d.DialTcpTransport(ctx, magicNetwork.ServerNetwork("tcp"))
 		if err != nil {
 			return nil, err
 		}
@@ -80,7 +80,7 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (netprox
 			return nil, err
 		}
 
-		conn, err := d.nextDialer.DialContext(ctx, network, d.addr)
+		conn, err := d.nextDialer.DialContext(ctx, magicNetwork.ServerNetwork("udp"), d.addr)
 		if err != nil {
 			return nil, fmt.Errorf("dial to %v error: %w", d.addr, err)
 		}
@@ -96,12 +96,16 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (netprox
 }
 
 func (d *Dialer) DialTcpTransport(ctx context.Context, magicNetwork string) (netproxy.Conn, error) {
+	mn, err := netproxy.ParseMagicNetwork(magicNetwork)
+	if err != nil {
+		return nil, err
+	}
 	ciph, err := ciphers.NewStreamCipher(d.EncryptMethod, d.EncryptPassword)
 	if err != nil {
 		return nil, err
 	}
 
-	c, err := d.nextDialer.DialContext(ctx, magicNetwork, d.addr)
+	c, err := d.nextDialer.DialContext(ctx, mn.ServerNetwork("tcp"), d.addr)
 	if err != nil {
 		return nil, fmt.Errorf("dial to %v error: %w", d.addr, err)
 	}

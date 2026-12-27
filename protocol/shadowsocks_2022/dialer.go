@@ -142,7 +142,7 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (netprox
 			return nil, err
 		}
 		// Shadowsocks transfer TCP traffic via TCP tunnel.
-		conn, err := d.parentDialer.DialContext(ctx, network, d.proxyAddress)
+		conn, err := d.parentDialer.DialContext(ctx, magicNetwork.ServerNetwork("tcp"), d.proxyAddress)
 		if err != nil {
 			return nil, err
 		}
@@ -175,14 +175,14 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (netprox
 }
 
 func (d *Dialer) ListenPacket(ctx context.Context, network string, addr string) (netproxy.PacketConn, error) {
-	// Parse magic network to preserve Mark and Mptcp settings
+	// Parse magic network to preserve Mark and Mptcp settings; the IP
+	// version describes the flow's target, not the hop to the server.
 	magicNetwork, err := netproxy.ParseMagicNetwork(network)
 	if err != nil {
 		return nil, err
 	}
 	// Shadowsocks transfer UDP traffic via UDP tunnel.
-	magicNetwork.Network = "udp"
-	network = magicNetwork.Encode()
+	network = magicNetwork.ServerNetwork("udp")
 	proxyAddress := d.proxyAddress
 	conn, err := d.parentDialer.DialContext(ctx, network, proxyAddress)
 	if err != nil {

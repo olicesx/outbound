@@ -57,16 +57,16 @@ func (s *Socks5) DialContext(ctx context.Context, network, addr string) (netprox
 			return nil, err
 		}
 
-		buf := pool.Get(socks.MaxAddrLen)
-		defer pool.Put(buf)
-
-		uAddress := uAddr.String()
-		h, p, _ := net.SplitHostPort(uAddress)
-		// if returned bind ip is unspecified
-		if ip, err := netip.ParseAddr(h); err == nil && ip.IsUnspecified() {
-			// indicate using conventional addr
-			h, _, _ = net.SplitHostPort(s.addr)
-			uAddress = net.JoinHostPort(h, p)
+		uAddress, family, err := s.udpRelay(uAddr)
+		if err != nil {
+			_ = c.Close()
+			return nil, err
+		}
+		// The family hint describes the proxied flow, not the socket to
+		// the relay. Leave unpinned networks and other dial options intact.
+		if magicNetwork.IPVersion != "" && magicNetwork.IPVersion != family {
+			magicNetwork.IPVersion = family
+			network = magicNetwork.Encode()
 		}
 
 		conn, err := s.dialer.DialContext(ctx, network, uAddress)
@@ -85,6 +85,31 @@ func (s *Socks5) DialContext(ctx context.Context, network, addr string) (netprox
 	default:
 		return nil, fmt.Errorf("%w: %v", netproxy.UnsupportedTunnelTypeError, network)
 	}
+}
+
+func (s *Socks5) udpRelay(bind socks.Addr) (address, family string, err error) {
+	host, port, err := net.SplitHostPort(bind.String())
+	if err != nil || host == "" || port == "0" {
+		return "", "", errors.New("[socks5] invalid UDP relay address")
+	}
+	ip, _ := netip.ParseAddr(host)
+	if ip.Unmap().IsUnspecified() {
+		// Some servers return a wildcard BND.ADDR and only supply the port.
+		host, _, err = net.SplitHostPort(s.addr)
+		if err != nil || host == "" {
+			return "", "", errors.New("[socks5] invalid proxy address for UDP relay")
+		}
+		ip, _ = netip.ParseAddr(host)
+	}
+	if !ip.IsValid() {
+		// Let the underlying dialer resolve the relay hostname.
+		return net.JoinHostPort(host, port), "", nil
+	}
+	ip = ip.Unmap()
+	if ip.Is4() {
+		return net.JoinHostPort(ip.String(), port), "4", nil
+	}
+	return net.JoinHostPort(ip.String(), port), "6", nil
 }
 
 // connect takes an existing connection to a socks5 proxy server,

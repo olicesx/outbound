@@ -63,6 +63,12 @@ var Errors = []error{
 // Addr represents a SOCKS address as defined in RFC 1928 section 5.
 type Addr []byte
 
+// AnyAddr is the address a client sends as DST.ADDR/DST.PORT of a UDP
+// ASSOCIATE request when it does not know the source it will send datagrams
+// from, as RFC 1928 section 7 requires. Servers may use it to limit the
+// association. Callers must not modify it.
+var AnyAddr = Addr{ATypIP4, 0, 0, 0, 0, 0, 0}
+
 // String serializes SOCKS address a to string form.
 func (a Addr) String() string {
 	var host, port string

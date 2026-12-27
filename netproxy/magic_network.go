@@ -43,6 +43,16 @@ func (mn MagicNetwork) Encode() string {
 	return string(b)
 }
 
+// ServerNetwork returns the network for the hop to a proxy server when a
+// flow is described by mn. IPVersion constrains how the flow's target name is
+// resolved; it says nothing about the server, whose family follows its own
+// address, so it is dropped. Mark and Mptcp describe the socket and are kept.
+func (mn MagicNetwork) ServerNetwork(transport string) string {
+	mn.Network = transport
+	mn.IPVersion = ""
+	return mn.Encode()
+}
+
 func ParseMagicNetwork(network string) (mn *MagicNetwork, err error) {
 	if len(network) == 0 {
 		return &MagicNetwork{}, nil

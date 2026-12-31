@@ -387,7 +387,7 @@ func ParseSip003Opts(opts string) Sip003Opts {
 			sip003Opts.Obfs = a[1]
 		case "obfs-path", "obfs-uri", "path":
 			if !strings.HasPrefix(a[1], "/") {
-				a[1] += "/"
+				a[1] = "/" + a[1]
 			}
 			sip003Opts.Path = a[1]
 		case "obfs-host", "host":

@@ -279,6 +279,12 @@ func (s *Hysteria2) ExportToURL() string {
 	if s.CCOverride != "" {
 		q.Set("cc_override", s.CCOverride)
 	}
+	// The link is replayed when dae clones a dialer with group-level options;
+	// without the obfs the clone silently builds a different node.
+	if s.ObfsPassword != "" {
+		q.Set("obfs", "salamander")
+		q.Set("obfs-password", s.ObfsPassword)
+	}
 	t.RawQuery = q.Encode()
 	return t.String()
 }

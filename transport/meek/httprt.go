@@ -23,7 +23,7 @@ var (
 
 const maxMeekResponseBodySize = 1 << 20
 
-func meekRoundTripperCacheKey(scope, addr, url string, tlsConfig *tls.Config) string {
+func meekRoundTripperCacheKey(scope, addr, url string, tlsConfig *tls.Config, chain string) string {
 	serverName := ""
 	insecure := false
 	nextProtos := ""
@@ -32,7 +32,7 @@ func meekRoundTripperCacheKey(scope, addr, url string, tlsConfig *tls.Config) st
 		insecure = tlsConfig.InsecureSkipVerify
 		nextProtos = strings.Join(tlsConfig.NextProtos, "\x01")
 	}
-	return fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%t\x00%s", scope, addr, url, serverName, insecure, nextProtos)
+	return fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%t\x00%s\x00%s", scope, addr, url, serverName, insecure, nextProtos, chain)
 }
 
 type httpTripperClient struct {
@@ -101,7 +101,9 @@ func readMeekResponseBody(body io.Reader) ([]byte, error) {
 }
 
 func (c *httpTripperClient) getRoundTripper() http.RoundTripper {
-	cacheKey := meekRoundTripperCacheKey(netproxy.TransportCacheNamespace(c.nextDialer), c.addr, c.url, c.tlsConfig)
+	// The transport dials through c.nextDialer; nodes that share the front
+	// address but not the chain below must not share one RoundTripper.
+	cacheKey := meekRoundTripperCacheKey(netproxy.TransportCacheNamespace(c.nextDialer), c.addr, c.url, c.tlsConfig, netproxy.DialerIdentity(c.nextDialer))
 	globalRoundTripperCacheAccess.Lock()
 	defer globalRoundTripperCacheAccess.Unlock()
 	if globalRoundTripperCacheMap == nil {

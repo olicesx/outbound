@@ -35,8 +35,8 @@ var (
 	globalCCAccess sync.Mutex
 )
 
-func grpcClientCacheKey(scope, serverName, address string, allowInsecure bool, somark uint32, mptcp bool) string {
-	return fmt.Sprintf("%s\x00%s\x00%s\x00%t\x00%d\x00%t", scope, serverName, address, allowInsecure, somark, mptcp)
+func grpcClientCacheKey(scope, serverName, address string, allowInsecure bool, somark uint32, mptcp bool, chain string) string {
+	return fmt.Sprintf("%s\x00%s\x00%s\x00%t\x00%d\x00%t\x00%s", scope, serverName, address, allowInsecure, somark, mptcp, chain)
 }
 
 func scopedCachePrefix(scope string) string {
@@ -509,7 +509,9 @@ func systemCertPoolCached() (*x509.CertPool, error) {
 
 func getGrpcClientConn(ctx context.Context, tcpDialer netproxy.Dialer, serverName string, address string, allowInsecure bool, somark uint32, mptcp bool) (*clientConnMeta, ccCanceller, error) {
 	scope := netproxy.TransportCacheNamespace(tcpDialer)
-	cacheKey := grpcClientCacheKey(scope, serverName, address, allowInsecure, somark, mptcp)
+	// The ClientConn below dials through tcpDialer, so two nodes sharing the
+	// destination but not the chain below this hop must not share it.
+	cacheKey := grpcClientCacheKey(scope, serverName, address, allowInsecure, somark, mptcp, netproxy.DialerIdentity(tcpDialer))
 	// allowInsecure?
 	roots, err := systemCertPoolCached()
 	if err != nil {
@@ -545,7 +547,6 @@ func getGrpcClientConn(ctx context.Context, tcpDialer netproxy.Dialer, serverNam
 		}
 	}
 
-	// TODO Should support chain proxy to the same destination
 	if cached, found := globalCCMap[cacheKey]; found && cached.cc.GetState() != connectivity.Shutdown {
 		// Cache hits return a no-op canceller: the shared ClientConn must
 		// outlive any single borrower.

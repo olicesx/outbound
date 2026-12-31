@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/gorilla/websocket"
 )
 
@@ -86,6 +87,18 @@ func (c *conn) Write(b []byte) (n int, err error) {
 	}
 	return n, nil
 }
+
+// ReadBuffered marks the conn as a framing layer for the capability walkers
+// (dae's relay offload gate peels only conns that pass bytes through
+// unmodified). gorilla's embedded UnderlyingConn would otherwise advertise
+// the raw TCP socket and let a relay splice around the WebSocket framing.
+// The count is layer-local: gorilla's client reads frame payloads straight
+// from the socket, so no byte is reported as immediately readable.
+func (c *conn) ReadBuffered() int {
+	return 0
+}
+
+var _ netproxy.ReadBufferer = (*conn)(nil)
 
 func (c *conn) SetDeadline(t time.Time) error {
 	_ = c.SetReadDeadline(t)

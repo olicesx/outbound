@@ -539,7 +539,7 @@ func (c *UdpConn) mapReceivedPacket(packet *netproxy.ReceivedPacket) (*netproxy.
 		payload, addr, err = c.decodeChachaPacket(packet.Data, time.Now())
 	}
 	if err != nil {
-		packet.Err = err
+		packet.Err = protocol.DatagramDroppedUnlessReplay(err)
 		packet.Data = nil
 		return packet, true
 	}
@@ -575,7 +575,9 @@ func (c *UdpConn) ReadFrom(b []byte) (int, netip.AddrPort, error) {
 		payload, addr, err = c.decodeChachaPacket(buf[:n], time.Now())
 	}
 	if err != nil {
-		return 0, netip.AddrPort{}, err
+		// The datagram was consumed: an undecodable reply is a per-datagram
+		// event, not a reason to retire the session.
+		return 0, netip.AddrPort{}, protocol.DatagramDroppedUnlessReplay(err)
 	}
 	if len(payload) > len(b) {
 		return 0, addr, netproxy.DatagramDropped(io.ErrShortBuffer)

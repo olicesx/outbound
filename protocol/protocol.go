@@ -1,10 +1,12 @@
 package protocol
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/daeuniverse/outbound/common"
+	"github.com/daeuniverse/outbound/netproxy"
 )
 
 var (
@@ -21,6 +23,17 @@ var (
 	// have to check for both.
 	ErrTimestampExpired = fmt.Errorf("timestamp expired")
 )
+
+// DatagramDroppedUnlessReplay wraps a decode failure of an already consumed
+// datagram as a per-datagram drop, but keeps the replay-attack signal intact:
+// consumers escalate that one on their own threshold instead of counting it
+// as a dropped datagram.
+func DatagramDroppedUnlessReplay(err error) error {
+	if errors.Is(err, ErrReplayAttack) {
+		return err
+	}
+	return netproxy.DatagramDropped(err)
+}
 
 type Protocol string
 

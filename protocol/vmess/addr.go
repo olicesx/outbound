@@ -126,8 +126,12 @@ func (m *Metadata) CompleteFromInstructionData(instructionData []byte) (err erro
 		}
 		m.Hostname = net.IP(instructionData[41:57]).String()
 	case protocol.MetadataTypeDomain:
-		if len(instructionData) < 42+int(instructionData[41]) {
-			return fmt.Errorf("bad domain req: insuffient data: expected %v but got: %v", 42+int(instructionData[41]), len(instructionData))
+		// The length byte itself must be present before it is read.
+		if len(instructionData) < 42 {
+			return fmt.Errorf("bad domain req: insuffient data: expected 42 but got: %v", len(instructionData))
+		}
+		if expected := 42 + int(instructionData[41]); len(instructionData) < expected {
+			return fmt.Errorf("bad domain req: insuffient data: expected %v but got: %v", expected, len(instructionData))
 		}
 		m.Hostname = string(instructionData[42 : 42+int(instructionData[41])])
 	case protocol.MetadataTypeMsg:

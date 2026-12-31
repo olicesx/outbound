@@ -70,7 +70,7 @@ func (c *UdpConn) mapReceivedPacket(packet *netproxy.ReceivedPacket) (*netproxy.
 	n, err := DecryptUDP(decoded[:0], key, packet.Data, ShadowsocksReusedInfo)
 	if err != nil {
 		decoded.Put()
-		packet.Err = err
+		packet.Err = netproxy.DatagramDropped(err)
 		packet.Data = nil
 		return packet, true
 	}
@@ -86,7 +86,7 @@ func (c *UdpConn) mapReceivedPacket(packet *netproxy.ReceivedPacket) (*netproxy.
 	payload, from, err := splitDecryptedUdp(decoded[:n])
 	if err != nil {
 		decoded.Put()
-		packet.Err = err
+		packet.Err = netproxy.DatagramDropped(err)
 		packet.Data = nil
 		return packet, true
 	}
@@ -418,14 +418,16 @@ func (c *UdpConn) ReadFrom(b []byte) (int, netip.AddrPort, error) {
 	plain := enc[saltLen:]
 	n, err = DecryptUDP(plain, key, enc[:n], ShadowsocksReusedInfo)
 	if err != nil {
-		return 0, netip.AddrPort{}, err
+		// The datagram was consumed: a reply that fails to decode must not
+		// retire the session (dae treats an untyped error as a hard failure).
+		return 0, netip.AddrPort{}, netproxy.DatagramDropped(err)
 	}
 	if c.bloom != nil && c.bloom.ExistOrAdd(enc[:saltLen]) {
 		return 0, netip.AddrPort{}, protocol.ErrReplayAttack
 	}
 	payload, addr, err := splitDecryptedUdp(plain[:n])
 	if err != nil {
-		return 0, netip.AddrPort{}, err
+		return 0, netip.AddrPort{}, netproxy.DatagramDropped(err)
 	}
 	if len(payload) > len(b) {
 		return 0, addr, netproxy.DatagramDropped(io.ErrShortBuffer)

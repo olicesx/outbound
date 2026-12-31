@@ -347,12 +347,6 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 			return len(b), nil
 		}
 		isHttpReq := !c.proxy.https && httpRequestLinePattern.Match(firstLine)
-		payload := b
-		bufferedPrefixLen := 0
-		if hadPendingFirstWrite && !isHttpReq {
-			payload = bytes.Clone(handshakeInput)
-			bufferedPrefixLen = len(payload) - len(b)
-		}
 
 		var req *http.Request
 		if isHttpReq && !c.proxy.https {
@@ -376,11 +370,49 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 				// Error
 				return 0, err
 			}
-
-			req.URL.Scheme = "http"
-			req.URL.Host = c.tgt
-			c.pendingFirstWrite.Reset()
-		} else {
+			// The head is complete, but the body may still be arriving:
+			// ReadRequest binds req.Body to this snapshot only, and
+			// WriteProxy fails the whole exchange with unexpected EOF as soon
+			// as the body is short. Hold the request until the body is present
+			// (within the same budget as the head), or tunnel it once it
+			// outgrows that budget or the client waits for 100 Continue.
+			body, bodyErr := io.ReadAll(req.Body)
+			switch {
+			case bodyErr == nil:
+				if len(body) > 0 {
+					req.Body = io.NopCloser(bytes.NewReader(body))
+					if req.ContentLength >= 0 {
+						req.ContentLength = int64(len(body))
+					}
+				}
+			case errors.Is(bodyErr, io.ErrUnexpectedEOF):
+				expectContinue := strings.EqualFold(req.Header.Get("Expect"), "100-continue")
+				if !expectContinue && len(handshakeInput) <= maxPendingFirstWriteSize {
+					if c.pendingFirstWrite.Len() == 0 {
+						_, _ = c.pendingFirstWrite.Write(handshakeInput)
+					}
+					return len(b), nil
+				}
+				// Too large to buffer: the buffered bytes are the origin-form
+				// request the target expects verbatim, so tunnel them.
+				isHttpReq = false
+				req = nil
+			default:
+				return 0, bodyErr
+			}
+			if isHttpReq {
+				req.URL.Scheme = "http"
+				req.URL.Host = c.tgt
+				c.pendingFirstWrite.Reset()
+			}
+		}
+		payload := b
+		bufferedPrefixLen := 0
+		if !isHttpReq {
+			if hadPendingFirstWrite {
+				payload = bytes.Clone(handshakeInput)
+				bufferedPrefixLen = len(payload) - len(b)
+			}
 			// Arbitrary TCP
 
 			// HACK. http.ReadRequest also does this.

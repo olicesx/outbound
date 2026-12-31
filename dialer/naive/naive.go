@@ -10,9 +10,11 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/daeuniverse/outbound/dialer"
@@ -304,6 +306,15 @@ type naiveConn struct {
 	closeCtx          context.Context
 	closeCancel       context.CancelFunc
 	requestCancel     context.CancelFunc
+	// deadlineMu guards the two stream deadlines below. Each timer resets the
+	// stream on expiry, the only per-stream cancellation an H2 stream over a
+	// shared session offers, so both behaviors are declared as
+	// "closes session".
+	deadlineMu   sync.Mutex
+	readTimer    *time.Timer
+	writeTimer   *time.Timer
+	readExpired  atomic.Bool
+	writeExpired atomic.Bool
 }
 
 func (c *naiveConn) newHandshakeContext() (context.Context, context.CancelFunc) {
@@ -476,6 +487,9 @@ func (c *naiveConn) ensureHandshake(firstWrite []byte) (stream *naiveH2Stream, f
 }
 
 func (c *naiveConn) Read(b []byte) (n int, err error) {
+	if c.readExpired.Load() {
+		return 0, os.ErrDeadlineExceeded
+	}
 	stream, _, _, err := c.ensureHandshake(nil)
 	if err != nil {
 		return 0, err
@@ -483,10 +497,17 @@ func (c *naiveConn) Read(b []byte) (n int, err error) {
 	if stream == nil {
 		return 0, io.EOF
 	}
-	return stream.Read(b)
+	n, err = stream.Read(b)
+	if err != nil && c.readExpired.Load() {
+		return n, os.ErrDeadlineExceeded
+	}
+	return n, err
 }
 
 func (c *naiveConn) Write(b []byte) (n int, err error) {
+	if c.writeExpired.Load() {
+		return 0, os.ErrDeadlineExceeded
+	}
 	stream, firstWriteN, owner, err := c.ensureHandshake(b)
 	if err != nil {
 		return 0, err
@@ -495,9 +516,16 @@ func (c *naiveConn) Write(b []byte) (n int, err error) {
 		return 0, io.EOF
 	}
 	if owner {
+		if c.writeExpired.Load() {
+			return 0, os.ErrDeadlineExceeded
+		}
 		return firstWriteN, nil
 	}
-	return stream.Write(b)
+	n, err = stream.Write(b)
+	if err != nil && c.writeExpired.Load() {
+		return n, os.ErrDeadlineExceeded
+	}
+	return n, err
 }
 
 func (c *naiveConn) Close() error {
@@ -524,26 +552,71 @@ func (c *naiveConn) Close() error {
 }
 
 func (c *naiveConn) SetDeadline(t time.Time) error {
-	_ = t
-	// naiveConn represents a single H2 CONNECT stream multiplexed over a shared
-	// TCP/TLS session. Propagating stream deadlines to the underlying socket
-	// would affect every other stream on the same pooled H2 connection.
-	//
-	// The TCP dial / TLS handshake / CONNECT setup already honor their own
-	// contexts. Once the stream is established, per-stream deadlines cannot be
-	// implemented safely via the shared raw connection, so this is intentionally
-	// a no-op.
+	if err := c.SetReadDeadline(t); err != nil {
+		return err
+	}
+	return c.SetWriteDeadline(t)
+}
+
+// ReadDeadlineClosesSession implements netproxy.ReadDeadlineBehavior: the
+// read deadline timer ends the response body, after which the stream is
+// unusable.
+func (c *naiveConn) ReadDeadlineClosesSession() bool {
+	return true
+}
+
+// WriteDeadlineClosesSession implements netproxy.WriteDeadlineBehavior: the
+// write deadline timer ends the request body, after which the stream is
+// unusable.
+func (c *naiveConn) WriteDeadlineClosesSession() bool {
+	return true
+}
+
+// armStreamDeadline arms one stream deadline. The underlying TCP/TLS session
+// is shared by every multiplexed stream, so a deadline can never reach the
+// raw conn; instead its timer resets this stream, which fails the blocked
+// Read or Write with os.ErrDeadlineExceeded. A deadline armed before the
+// handshake completes takes effect as soon as the stream exists.
+func (c *naiveConn) armStreamDeadline(timer **time.Timer, expired *atomic.Bool, t time.Time, end func(*naiveH2Stream) error) error {
+	c.deadlineMu.Lock()
+	defer c.deadlineMu.Unlock()
+	if *timer != nil {
+		(*timer).Stop()
+		*timer = nil
+	}
+	expired.Store(false)
+	if t.IsZero() {
+		return nil
+	}
+	endStream := func() {
+		expired.Store(true)
+		c.stateMu.Lock()
+		stream := c.stream
+		c.stateMu.Unlock()
+		if stream != nil {
+			_ = end(stream)
+		}
+	}
+	delay := time.Until(t)
+	if delay <= 0 {
+		endStream()
+		return nil
+	}
+	*timer = time.AfterFunc(delay, endStream)
 	return nil
 }
 
 func (c *naiveConn) SetReadDeadline(t time.Time) error {
-	_ = t
-	return nil
+	return c.armStreamDeadline(&c.readTimer, &c.readExpired, t, func(s *naiveH2Stream) error {
+		return s.responseBody.Close()
+	})
 }
 
 func (c *naiveConn) SetWriteDeadline(t time.Time) error {
-	_ = t
-	return nil
+	return c.armStreamDeadline(&c.writeTimer, &c.writeExpired, t, func(s *naiveH2Stream) error {
+		s.requestBody.CloseWithError(os.ErrDeadlineExceeded)
+		return nil
+	})
 }
 
 // naiveH2Stream wraps the read/write sides of an H2 CONNECT tunnel with padding.

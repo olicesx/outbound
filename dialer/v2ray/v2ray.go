@@ -476,6 +476,12 @@ func (s *V2Ray) ExportToURL() string {
 			common.SetValue(&query, "alpn", s.Alpn)
 			common.SetValue(&query, "flow", s.Flow)
 			common.SetValue(&query, "fp", s.Fingerprint)
+			// REALITY credentials. The link is replayed when dae clones a
+			// dialer with group-level options; a clone built without them
+			// still constructs (zero public key) and fails on every dial.
+			common.SetValue(&query, "pbk", s.PublicKey)
+			common.SetValue(&query, "sid", s.ShortId)
+			common.SetValue(&query, "spx", s.SpiderX)
 		}
 
 		U := url.URL{

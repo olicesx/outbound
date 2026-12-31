@@ -15,6 +15,7 @@ import (
 	"github.com/daeuniverse/outbound/netproxy"
 
 	"github.com/daeuniverse/outbound/pool"
+	"github.com/daeuniverse/outbound/protocol"
 	"github.com/daeuniverse/outbound/protocol/infra/socks"
 )
 
@@ -29,6 +30,9 @@ type PktConn struct {
 	closeOnce sync.Once
 	closeErr  error
 	addrCache common.LastStringValue[socks.Addr]
+	// domainIpMapping caches domain-shaped reply sources for this connection
+	// (see protocol.Metadata.DomainIpMapping).
+	domainIpMapping sync.Map
 }
 
 var _ netproxy.PacketReceiver = (*PktConn)(nil)
@@ -43,8 +47,9 @@ func (pc *PktConn) RegisterPacketReceiver(handler netproxy.PacketReceiveHandler)
 
 // parseSocksUdpPayload splits one decoded SOCKS UDP datagram into the reply
 // payload and its source address. Shared by the polling readFrom and the
-// push-mode receiver so the two decode paths cannot drift.
-func parseSocksUdpPayload(data []byte) (payload []byte, from netip.AddrPort, err error) {
+// push-mode receiver so the two decode paths cannot drift. domainIpMapping is
+// the connection-owned cache for domain-shaped reply sources.
+func parseSocksUdpPayload(data []byte, domainIpMapping *sync.Map) (payload []byte, from netip.AddrPort, err error) {
 	// Every failure below is a per-datagram event: the datagram was already
 	// drained from the socket and the session stays usable. The typed
 	// datagram-dropped contract tells consumers to drop this one datagram
@@ -64,12 +69,17 @@ func parseSocksUdpPayload(data []byte) (payload []byte, from netip.AddrPort, err
 	}
 	addrPort, ok := tgtAddr.AddrPort()
 	if !ok {
-		// Domain-shaped reply: keep the legacy resolution path.
-		target, err := net.ResolveUDPAddr("udp", tgtAddr.String())
+		// Domain-shaped reply source: resolve through the datapath resolver
+		// (time-bounded, cached per connection) rather than the process
+		// resolver, which can park this read loop indefinitely when the
+		// system resolver points at a daemon this process itself serves.
+		metadata, err := protocol.ParseMetadata(tgtAddr.String())
 		if err != nil {
-			return nil, netip.AddrPort{}, netproxy.DatagramDropped(errors.New("wrong target addr"))
+			return nil, netip.AddrPort{}, netproxy.DatagramDropped(fmt.Errorf("wrong target addr: %w", err))
 		}
-		addrPort = target.AddrPort()
+		if addrPort, err = metadata.DomainIpMapping(domainIpMapping); err != nil {
+			return nil, netip.AddrPort{}, netproxy.DatagramDropped(err)
+		}
 	}
 	return data[3+len(tgtAddr):], addrPort, nil
 }
@@ -78,7 +88,7 @@ func (pc *PktConn) mapReceivedPacket(packet *netproxy.ReceivedPacket) (*netproxy
 	if packet.Err != nil {
 		return packet, true
 	}
-	payload, from, err := parseSocksUdpPayload(packet.Data)
+	payload, from, err := parseSocksUdpPayload(packet.Data, &pc.domainIpMapping)
 	if err != nil {
 		packet.Err = err
 		packet.Data = nil
@@ -165,7 +175,7 @@ func (pc *PktConn) readFromStaged(b, wire []byte) (int, netip.AddrPort, netip.Ad
 	// +----+------+------+----------+----------+----------+
 	// | 2  |  1   |  1   | Variable |    2     | Variable |
 	// +----+------+------+----------+----------+----------+
-	payload, target, err := parseSocksUdpPayload(wire[:n])
+	payload, target, err := parseSocksUdpPayload(wire[:n], &pc.domainIpMapping)
 	if err != nil {
 		return n, raddr, netip.AddrPort{}, err
 	}

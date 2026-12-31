@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"sync/atomic"
 	"testing"
+
+	"github.com/daeuniverse/outbound/netproxy"
 )
 
 type closeIdleSpyRoundTripper struct {
@@ -30,8 +32,8 @@ func TestMeekRoundTripperCacheKeyIncludesALPN(t *testing.T) {
 	http1 := base.Clone()
 	http1.NextProtos = []string{"http/1.1"}
 
-	keyH2 := meekRoundTripperCacheKey("scope", "proxy:443", "https://edge.example", h2)
-	keyHTTP1 := meekRoundTripperCacheKey("scope", "proxy:443", "https://edge.example", http1)
+	keyH2 := meekRoundTripperCacheKey("scope", "proxy:443", "https://edge.example", h2, "")
+	keyHTTP1 := meekRoundTripperCacheKey("scope", "proxy:443", "https://edge.example", http1, "")
 	if keyH2 == keyHTTP1 {
 		t.Fatal("cache key shared transports with different ALPN")
 	}
@@ -79,7 +81,7 @@ func TestRoundTripPropagatesRequestContext(t *testing.T) {
 
 	globalRoundTripperCacheAccess.Lock()
 	globalRoundTripperCacheMap = map[string]http.RoundTripper{
-		meekRoundTripperCacheKey("", client.addr, client.url, client.tlsConfig): spy,
+		meekRoundTripperCacheKey("", client.addr, client.url, client.tlsConfig, netproxy.DialerIdentity(client.nextDialer)): spy,
 	}
 	globalRoundTripperCacheAccess.Unlock()
 
@@ -110,8 +112,8 @@ func TestCleanScopedRoundTripperCacheOnlyClosesMatchingScope(t *testing.T) {
 	spyB := &closeIdleSpyRoundTripper{}
 	globalRoundTripperCacheAccess.Lock()
 	globalRoundTripperCacheMap = map[string]http.RoundTripper{
-		meekRoundTripperCacheKey("scope-a", "test-a", "https://a.example", &tls.Config{}): spyA,
-		meekRoundTripperCacheKey("scope-b", "test-b", "https://b.example", &tls.Config{}): spyB,
+		meekRoundTripperCacheKey("scope-a", "test-a", "https://a.example", &tls.Config{}, ""): spyA,
+		meekRoundTripperCacheKey("scope-b", "test-b", "https://b.example", &tls.Config{}, ""): spyB,
 	}
 	globalRoundTripperCacheAccess.Unlock()
 
@@ -150,7 +152,7 @@ func TestRoundTripRejectsOversizedResponse(t *testing.T) {
 
 	globalRoundTripperCacheAccess.Lock()
 	globalRoundTripperCacheMap = map[string]http.RoundTripper{
-		meekRoundTripperCacheKey("", client.addr, client.url, client.tlsConfig): spy,
+		meekRoundTripperCacheKey("", client.addr, client.url, client.tlsConfig, netproxy.DialerIdentity(client.nextDialer)): spy,
 	}
 	globalRoundTripperCacheAccess.Unlock()
 

@@ -67,7 +67,7 @@ func (c *UdpConn) mapReceivedPacket(packet *netproxy.ReceivedPacket) (*netproxy.
 	}
 	payload, from, err := c.decryptAndSplitUdp(packet.Data)
 	if err != nil {
-		packet.Err = err
+		packet.Err = netproxy.DatagramDropped(err)
 		packet.Data = nil
 		return packet, true
 	}
@@ -129,7 +129,7 @@ func (c *UdpConn) readFromStaged(b, wire []byte) (n int, from netip.AddrPort, er
 
 	payload, from, err := c.decryptAndSplitUdp(wire[:n])
 	if err != nil {
-		return 0, netip.AddrPort{}, err
+		return 0, netip.AddrPort{}, netproxy.DatagramDropped(err)
 	}
 	if len(payload) > len(b) {
 		// The datagram was consumed; the next ReadFrom sees the next one.
